@@ -63,3 +63,15 @@ python3 scripts/backfill-run-summaries.py -c config.json
 ```
 
 Only runs whose library QC has already been collected get a summary. Existing summaries are left alone unless `--overwrite` is given.
+
+## Species inference
+
+Each library's inferred species is the most abundant non-human species in its top 5 Bracken species abundances, or, for a project with `fixed_genome_size` set in the projects definition file, the project's species. Its genome size (used to estimate depth of coverage) comes from the known species list.
+
+Species are matched by NCBI taxonomy ID (`project_species_taxid`, `ncbi_taxonomy_id`, and the pipeline's `abundance_N_taxonomy_id` columns), so a species named differently in different places still matches. Runs analyzed before the pipeline reported taxonomy IDs (Aug 2023) are matched by name instead. The inferred species' taxonomy ID is written to library QC as `inferred_species_taxid`.
+
+## Tests
+
+```
+python -m unittest discover -s tests
+```

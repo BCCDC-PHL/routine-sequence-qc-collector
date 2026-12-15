@@ -249,59 +249,128 @@ def scan(config: dict[str, object]) -> Iterator[Optional[dict[str, str]]]:
         yield analysis_dir
 
 
-def infer_species(config: dict[str, object], species_abundance, project_id):
+# Species
+#
+# Species are identified by NCBI taxonomy ID where one is available, and by
+# name otherwise. Names can differ between taxonomy database versions (and
+# between our config files and Kraken/Bracken's names), but taxonomy IDs
+# don't. The pipeline's top-N abundance files have included taxonomy IDs
+# since routine-sequence-qc v0.4.x (Aug 2023); runs analyzed before then
+# only have names.
+#
+# A species is a dict: {'name': str or None, 'taxid': str or None}.
+
+HUMAN = {'name': 'Homo sapiens', 'taxid': '9606'}
+
+ABUNDANCE_RANKS = range(1, 6)
+
+
+def normalize_taxid(taxid) -> Optional[str]:
     """
-    :return: Name of inferred species.
-    :rtype: str
+    Taxonomy IDs as strings (they're read from CSV files and JSON), or None
+    if missing.
     """
-    species_abundance_keys = [
-        'abundance_5_',
-        'abundance_4_',
-        'abundance_3_',
-        'abundance_2_',
-        'abundance_1_',
+    if taxid is None:
+        return None
+    taxid = str(taxid).strip()
+    return taxid if taxid != '' else None
+
+
+def same_species(a: dict, b: dict) -> bool:
+    """
+    True if `a` and `b` are the same species: by taxonomy ID if both have
+    one, otherwise by name.
+    """
+    if a.get('taxid') and b.get('taxid'):
+        return a['taxid'] == b['taxid']
+    return a.get('name') is not None and a.get('name') == b.get('name')
+
+
+def top_species(species_abundance: dict) -> list[dict]:
+    """
+    The species in a library's top-N abundances, most abundant first, each
+    with its fraction of total reads. Ranks with no species, or no
+    abundance, are left out.
+
+    :param species_abundance: One library's species abundance record. Keys: ['abundance_1_name', 'abundance_1_taxonomy_id', 'abundance_1_fraction_total_reads', ...]
+    :type species_abundance: dict[str, object]
+    :return: Species. Keys: ['name', 'taxid', 'fraction_total_reads']
+    :rtype: list[dict[str, object]]
+    """
+    species = []
+    for n in ABUNDANCE_RANKS:
+        prefix = 'abundance_' + str(n) + '_'
+        name = species_abundance.get(prefix + 'name')
+        taxid = normalize_taxid(species_abundance.get(prefix + 'taxonomy_id'))
+        fraction = species_abundance.get(prefix + 'fraction_total_reads')
+        if (name or taxid) and isinstance(fraction, (int, float)):
+            species.append({'name': name, 'taxid': taxid, 'fraction_total_reads': fraction})
+
+    return species
+
+
+def lookup_known_species(config: dict[str, object], species: dict) -> Optional[dict]:
+    """
+    Find a species in the known species list, by taxonomy ID if it has one,
+    otherwise by name. (The list is keyed by both.)
+    """
+    known_species = config.get('known_species', {})
+    if species.get('taxid') and species['taxid'] in known_species:
+        return known_species[species['taxid']]
+    if not species.get('taxid') and species.get('name') in known_species:
+        return known_species[species['name']]
+    return None
+
+
+def infer_species(config: dict[str, object], species_abundance: dict, project_id: str) -> Optional[dict]:
+    """
+    Infer the species sequenced in a library.
+
+    For a project with a fixed genome size, it's the project's species.
+    Otherwise it's the most abundant non-human species in the library.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :param species_abundance: The library's species abundance record.
+    :type species_abundance: dict[str, object]
+    :param project_id: The library's project ID.
+    :type project_id: str
+    :return: Inferred species, or None if it can't be inferred. Keys: ['name', 'taxid']
+    :rtype: Optional[dict[str, str]]
+    """
+    project = config.get('projects', {}).get(project_id)
+    if project and project.get('fixed_genome_size'):
+        species = {
+            'name': project.get('project_species_name'),
+            'taxid': normalize_taxid(project.get('project_species_taxid')),
+        }
+        if not (species['name'] or species['taxid']):
+            return None
+        if species['name'] is None:
+            species['name'] = (lookup_known_species(config, species) or {}).get('species_name')
+        return species
+
+    candidates = [
+        s for s in top_species(species_abundance)
+        if s['fraction_total_reads'] > 0 and not same_species(s, HUMAN)
     ]
-    inferred_species = None
-    if 'projects' in config and project_id in config['projects']:
-        project = config['projects'][project_id]
-        if 'fixed_genome_size' in project and project['fixed_genome_size']:
-            inferred_species = project.get('project_species_name', None)
-        else:
-            greatest_fraction_total_reads = 0.0
-            for k in species_abundance_keys:
-                if species_abundance[k + 'name'] != 'Homo sapiens' and species_abundance[k + 'fraction_total_reads'] > greatest_fraction_total_reads:
-                    inferred_species = species_abundance[k + 'name']
-                    greatest_fraction_total_reads = species_abundance[k + 'fraction_total_reads']
-    else:
-        greatest_fraction_total_reads = 0.0
-        for k in species_abundance_keys:
-            if (k + 'name') in species_abundance and species_abundance[k + 'name'] != 'Homo sapiens' and species_abundance[k + 'fraction_total_reads'] > greatest_fraction_total_reads:
-                inferred_species = species_abundance[k + 'name']
-                greatest_fraction_total_reads = species_abundance[k + 'fraction_total_reads']
+    if not candidates:
+        return None
+    most_abundant = max(candidates, key=lambda s: s['fraction_total_reads'])
 
-    return inferred_species
+    return {'name': most_abundant['name'], 'taxid': most_abundant['taxid']}
 
 
-def get_percent_reads_by_species_name(species_abundance, species_name):
+def get_percent_reads_by_species(species_abundance: dict, species: dict) -> Optional[float]:
     """
+    Percentage of a library's reads assigned to `species`, or None if it
+    isn't among the library's top-N abundances.
     """
-    percent_reads = None
-    species_abundance_keys = [
-        'abundance_1_',
-        'abundance_2_',
-        'abundance_3_',
-        'abundance_4_',
-        'abundance_5_',
-    ]
+    for s in top_species(species_abundance):
+        if same_species(s, species):
+            return 100 * s['fraction_total_reads']
 
-    for k in species_abundance_keys:
-        try:
-            if species_abundance[k + 'name'] == species_name:
-                percent_reads = 100 * species_abundance[k + 'fraction_total_reads']
-        except KeyError as e:
-            pass
-
-    return percent_reads        
+    return None
     
     
 def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, str]]):
@@ -396,7 +465,17 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
     # species-abundance
     species_abundance_by_library_id = {library_id: {'library_id': library_id, 'project_id': libraries_by_library_id[library_id]['project_id']} for library_id in libraries_by_library_id.keys()}
     species_abundance_dst_file = os.path.join(config['output_dir'], "species-abundance", run_id + "_species_abundance.json")
-    if not os.path.exists(species_abundance_dst_file):
+    if os.path.exists(species_abundance_dst_file):
+        # Already collected: read it back, so that library QC (if it still
+        # needs collecting) infers species from the real abundances.
+        try:
+            with open(species_abundance_dst_file, 'r') as f:
+                for record in json.load(f):
+                    if record.get('library_id') in species_abundance_by_library_id:
+                        species_abundance_by_library_id[record['library_id']].update(record)
+        except (OSError, json.decoder.JSONDecodeError, AttributeError, TypeError) as e:
+            log.error({'event_type': 'read_species_abundance_failed', 'sequencing_run_id': run_id, 'species_abundance_file': species_abundance_dst_file, 'error': str(e)})
+    else:
         species_abundance_src_file = os.path.join(latest_routine_sequence_qc_output_path, 'abundance_top_n', 'top_5_abundances_species.csv')
         if os.path.exists(species_abundance_src_file):
             with open(species_abundance_src_file, 'r') as f:
@@ -411,9 +490,14 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
                             fraction_total_reads_key = 'abundance_' + str(n) + '_fraction_total_reads'
                             species_name = row.get(species_name_key, None)
                             species_abundance_by_library_id[library_id][species_name_key] = species_name
+                            # Taxonomy IDs are missing from runs analyzed
+                            # before Aug 2023 (see `infer_species`).
+                            taxonomy_id_key = 'abundance_' + str(n) + '_taxonomy_id'
+                            if taxonomy_id_key in row:
+                                species_abundance_by_library_id[library_id][taxonomy_id_key] = normalize_taxid(row[taxonomy_id_key])
                             try:
                                 fraction_total_reads = float(row.get(fraction_total_reads_key, None))
-                            except ValueError as e:
+                            except (TypeError, ValueError) as e:
                                 log.error({'event_type': 'collect_species_abundance_metric_failed', 'metric': fraction_total_reads_key, 'sequencing_run_id': run_id, 'library_id': library_id})
                             species_abundance_by_library_id[library_id][fraction_total_reads_key] = fraction_total_reads
 
@@ -459,14 +543,15 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
                         inferred_species = infer_species(config, species_abundance_by_library_id[library_id], project_id)
                         if inferred_species is not None:
                             log.debug({'event_type': 'library_species_inferred', 'sequencing_run_id': run_id, 'library_id': library_id, 'inferred_species': inferred_species})
-                            libraries_by_library_id[library_id]['inferred_species_name'] = inferred_species
-                            percent_inferred_species = get_percent_reads_by_species_name(species_abundance_by_library_id[library_id], inferred_species)
+                            libraries_by_library_id[library_id]['inferred_species_name'] = inferred_species['name']
+                            libraries_by_library_id[library_id]['inferred_species_taxid'] = inferred_species['taxid']
+                            percent_inferred_species = get_percent_reads_by_species(species_abundance_by_library_id[library_id], inferred_species)
                             if percent_inferred_species is None:
                                 log.error({"event_type": "collect_library_qc_metric_failed", "metric": "inferred_species_percent", 'library_id': library_id, 'inferred_species': inferred_species})
                             libraries_by_library_id[library_id]['inferred_species_percent'] = percent_inferred_species
-                            if 'known_species' in config and inferred_species in config['known_species']:
-                                inferred_species_genome_size = config['known_species'][inferred_species]['genome_size_mb']
-                                libraries_by_library_id[library_id]['inferred_species_genome_size_mb'] = inferred_species_genome_size
+                            known_species = lookup_known_species(config, inferred_species)
+                            if known_species is not None and known_species.get('genome_size_mb') is not None:
+                                libraries_by_library_id[library_id]['inferred_species_genome_size_mb'] = known_species['genome_size_mb']
                         else:
                             log.debug({'event_type': 'library_species_inference_failed', 'sequencing_run_id': run_id, 'library_id': library_id, 'inferred_species': inferred_species})
                         try:

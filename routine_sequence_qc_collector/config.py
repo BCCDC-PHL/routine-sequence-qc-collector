@@ -94,7 +94,7 @@ def get_known_species(config):
                 species['refseq_assembly_accession'] = row['refseq_assembly_accession']
 
             known_species[taxid] = species
-            if species['species_name'] != "":
+            if species.get('species_name'):
                 known_species[species['species_name']] = species
 
     return known_species
