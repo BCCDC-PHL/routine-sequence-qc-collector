@@ -31,6 +31,7 @@ def create_output_dirs(config):
         os.path.join(base_outdir, 'library-qc'),
         os.path.join(base_outdir, 'species-abundance'),
         os.path.join(base_outdir, 'bracken-species-abundances'),
+        os.path.join(base_outdir, RUN_SUMMARIES_SUBDIR),
     ]
     for output_dir in output_dirs:
         if not os.path.exists(output_dir):
@@ -112,49 +113,126 @@ def find_analysis_dirs(config, check_complete=True):
             yield None
 
             
-def find_runs(config):
+# Run summaries and the runs index
+#
+# Each collected run gets a small summary file in output_dir/run-qc/, and
+# runs.json (the list of runs the site offers) is built from those files.
+# So a run stays listed once it has been collected, even if it's later
+# added to the excluded runs list to stop it being scanned again. To take
+# a run off the site, delete its collected data (scripts/delete-run.py).
+
+RUN_SUMMARIES_SUBDIR = 'run-qc'
+RUN_SUMMARY_SUFFIX = '_run_qc.json'
+
+
+def run_summary(run_id: str, routine_sequence_qc_output_dir: str) -> Optional[dict]:
     """
-    Finda all runs that have routine sequence QC data.
+    Build a run's entry for runs.json from its routine sequence QC output.
+
+    :param run_id: Sequencing run ID.
+    :type run_id: str
+    :param routine_sequence_qc_output_dir: The run's latest routine sequence QC output directory.
+    :type routine_sequence_qc_output_dir: str
+    :return: Run summary, or None if the pipeline hasn't completed. Keys: ['run_id', 'instrument_type', 'run_qc_check']
+    :rtype: Optional[dict[str, object]]
+    """
+    if not os.path.exists(os.path.join(routine_sequence_qc_output_dir, 'pipeline_complete.json')):
+        return None
+
+    qc_check_info = {}
+    qc_check_complete_file = os.path.join(routine_sequence_qc_output_dir, 'qc_check_complete.json')
+    if os.path.exists(qc_check_complete_file):
+        try:
+            with open(qc_check_complete_file, 'r') as f:
+                qc_check_info = json.load(f)
+        except json.decoder.JSONDecodeError as e:
+            log.error({"event_type": "parse_qc_check_failed", "sequencing_run_id": run_id, "qc_check_file": qc_check_complete_file, "error": str(e)})
+
+    return {
+        'run_id': run_id,
+        'instrument_type': instrument.determine_instrument_type(run_id),
+        'run_qc_check': {
+            'checked_metrics': qc_check_info.get('checked_metrics', []),
+            'overall_qc_pass_fail': qc_check_info.get('overall_pass_fail', None),
+        }
+    }
+
+
+def run_summary_path(config: dict[str, object], run_id: str) -> str:
+    """
+    Path of the summary file for a run.
+    """
+    return os.path.join(config['output_dir'], RUN_SUMMARIES_SUBDIR, run_id + RUN_SUMMARY_SUFFIX)
+
+
+def write_json_atomically(path: str, data) -> None:
+    """
+    Write `data` as JSON to `path`, so that readers (e.g. the web server)
+    see either the old file or the new one, never a partial write.
+    """
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'w') as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_path, path)
+
+
+def write_run_summary(config: dict[str, object], run_id: str, routine_sequence_qc_output_dir: str) -> Optional[dict]:
+    """
+    Write (or rewrite) the summary file for a run.
+
+    :return: The summary written, or None if the pipeline hasn't completed.
+    :rtype: Optional[dict[str, object]]
+    """
+    summary = run_summary(run_id, routine_sequence_qc_output_dir)
+    if summary is None:
+        return None
+    path = run_summary_path(config, run_id)
+    write_json_atomically(path, summary)
+    log.debug({"event_type": "write_run_summary_complete", "sequencing_run_id": run_id, "dst_file": path})
+
+    return summary
+
+
+def read_run_summaries(config: dict[str, object]) -> list[dict]:
+    """
+    Read every run summary in the output dir, sorted by run ID.
+    Unreadable files are logged and skipped.
 
     :param config: Application config.
     :type config: dict[str, object]
-    :return: List of runs. Keys: ['run_id', 'instrument_type']
-    :rtype: list[dict[str, str]]
+    :return: Run summaries.
+    :rtype: list[dict[str, object]]
     """
-    log.info({"event_type": "find_runs_start"})
+    summaries_dir = os.path.join(config['output_dir'], RUN_SUMMARIES_SUBDIR)
     runs = []
-    all_analysis_dirs = sorted(list(os.listdir(config['analysis_by_run_dir'])))
-    all_run_ids = list(filter(instrument.matches_a_valid_run_id_regex, all_analysis_dirs))
-
-    for run_id in all_run_ids:
-        if run_id in config['excluded_runs']:
+    for filename in sorted(os.listdir(summaries_dir)):
+        if not filename.endswith(RUN_SUMMARY_SUFFIX):
             continue
-
-        instrument_type = instrument.determine_instrument_type(run_id)
-        analysis_dir = os.path.join(config['analysis_by_run_dir'], run_id)
-        latest_routine_sequence_qc_output_dir = find_latest_routine_sequence_qc_output(analysis_dir)
-        qc_check_complete_file = os.path.join(latest_routine_sequence_qc_output_dir, 'qc_check_complete.json')
-
-        qc_check_info = {}
-        if os.path.exists(qc_check_complete_file):
-            with open(qc_check_complete_file, 'r') as f:
-                qc_check_info = json.load(f)
-
-        check_metrics = qc_check_info.get('checked_metrics', [])
-        if os.path.exists(os.path.join(latest_routine_sequence_qc_output_dir, 'pipeline_complete.json')):
-            run = {
-                'run_id': run_id,
-                'instrument_type': instrument_type,
-                'run_qc_check': {
-                    'checked_metrics': check_metrics,
-                    'overall_qc_pass_fail': qc_check_info.get('overall_pass_fail', None),
-                }
-            }
-            runs.append(run)
-
-    log.info({"event_type": "find_runs_complete"})
+        path = os.path.join(summaries_dir, filename)
+        try:
+            with open(path, 'r') as f:
+                runs.append(json.load(f))
+        except (OSError, json.decoder.JSONDecodeError) as e:
+            log.error({"event_type": "read_run_summary_failed", "run_summary_file": path, "error": str(e)})
 
     return runs
+
+
+def write_runs_index(config: dict[str, object]) -> str:
+    """
+    Write runs.json: every collected run, built from the run summaries.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :return: Path of the runs file.
+    :rtype: str
+    """
+    runs = read_run_summaries(config)
+    runs_output_file = os.path.join(config['output_dir'], 'runs.json')
+    write_json_atomically(runs_output_file, runs)
+    log.info({"event_type": "write_runs_file_complete", "runs_file": runs_output_file, "num_runs": len(runs)})
+
+    return runs_output_file
 
 
 def scan(config: dict[str, object]) -> Iterator[Optional[dict[str, str]]]:
@@ -249,6 +327,9 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
     if not latest_routine_sequence_qc_output_path:
         log.error({'event_type': 'find_routine_sequence_qc_outdir_failed', 'sequencing_run_id': run_id})
         return None
+
+    # Rewritten on every scan, so a re-done QC check shows up on the site.
+    write_run_summary(config, run_id, latest_routine_sequence_qc_output_path)
 
     parsed_samplesheet_src_file = os.path.join(latest_routine_sequence_qc_output_path, 'parse_sample_sheet', 'sample_sheet.json')
     # If we can't find the parsed SampleSheet then we don't have a

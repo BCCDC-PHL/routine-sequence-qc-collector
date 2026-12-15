@@ -8,6 +8,10 @@ import shutil
 def main(args):
     """
     Delete the run data for a given run ID.
+
+    This includes the run's summary in run-qc/, so the run is dropped from
+    runs.json the next time the collector writes it (at the start and end
+    of each scan).
     """
     subdirs = [
         'bracken-species-abundances',
@@ -15,6 +19,7 @@ def main(args):
         'library-qc',
         'multiqc',
         'species-abundance',
+        'run-qc',
     ]
     for subdir in subdirs:
 
