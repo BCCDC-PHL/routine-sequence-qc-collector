@@ -50,11 +50,11 @@ def main():
 
             scan_start_timestamp = datetime.datetime.now()
 
-            runs = core.find_runs(config)
-            runs_output_file = os.path.join(config['output_dir'], 'runs.json')
-            with open(runs_output_file, 'w') as f:
-                json.dump(runs, f, indent=2)
-            log.info({"event_type": "write_runs_file_complete", "runs_file": runs_output_file})
+            # runs.json is built from the run summaries that collect_outputs
+            # writes, not from the runs this scan visits, so runs on the
+            # excluded runs list stay listed. Writing it before the scan
+            # picks up any runs deleted since the last scan.
+            core.write_runs_index(config)
 
             for run in core.scan(config):
                 if run is not None:
@@ -66,6 +66,7 @@ def main():
                     core.collect_outputs(config, run)
                 if quit_when_safe:
                     exit(0)
+            core.write_runs_index(config)
             scan_complete_timestamp = datetime.datetime.now()
             scan_duration_delta = scan_complete_timestamp - scan_start_timestamp
             scan_duration_seconds = scan_duration_delta.total_seconds()
